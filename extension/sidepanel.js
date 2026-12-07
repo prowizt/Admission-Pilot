@@ -331,9 +331,26 @@ function formatChatText(rawText) {
   // 2. Bold (**text**)
   html = html.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
   
-  // 3. Highlight [불일치...] and [일치...]
-  html = html.replace(/\[(불일치[^\]]*)\]/g, '<span class="bg-rose-100 text-rose-700 font-bold px-1.5 py-0.5 rounded-md inline-block my-0.5 shadow-sm">[$1]</span>');
-  html = html.replace(/\[(일치[^\]]*)\]/g, '<span class="bg-emerald-50 text-emerald-600 font-bold px-1.5 py-0.5 rounded-md inline-block my-0.5 border border-emerald-200">[$1]</span>');
+  // 3. 점검 결과 표시 색 (2026-11-20 공문 검토에도 확대)
+  //    빨강: [불일치…] [수정 필요…] / 주황: [확인 필요…] [확인 권장…] / 초록: [일치…] [정상…]
+  //    ([불일치] 를 먼저 바꿔야 [일치] 규칙과 겹치지 않음)
+  const TAG_RED = 'bg-rose-100 text-rose-700 font-bold px-1.5 py-0.5 rounded-md inline-block my-0.5 shadow-sm';
+  const TAG_AMBER = 'bg-amber-100 text-amber-800 font-bold px-1.5 py-0.5 rounded-md inline-block my-0.5 border border-amber-200';
+  const TAG_GREEN = 'bg-emerald-50 text-emerald-600 font-bold px-1.5 py-0.5 rounded-md inline-block my-0.5 border border-emerald-200';
+  html = html.replace(/\[((?:불일치|수정 ?필요)[^\]]*)\]/g, `<span class="${TAG_RED}">[$1]</span>`);
+  html = html.replace(/\[(확인 ?(?:필요|권장)[^\]]*)\]/g, `<span class="${TAG_AMBER}">[$1]</span>`);
+  html = html.replace(/\[((?:일치|정상)[^\]]*)\]/g, `<span class="${TAG_GREEN}">[$1]</span>`);
+  // 지적 위치 꼬리표 (2026-12-03): "📄 수입결의서 › 증빙 칸 —" → 회색 꼬리표 (문서 여러 개 검토 시 어느 문서인지)
+  const TAG_LOC = 'bg-slate-100 text-slate-600 font-semibold px-1.5 py-0.5 rounded-md inline-block my-0.5 border border-slate-200 text-[0.92em]';
+  //   끝 표시: "—" 또는 ":" 또는 굵게 끝(</strong>) — 끝 표시는 그대로 둠
+  html = html.replace(/📄\s*([^›<\n]{1,40}?)\s*›\s*([^—:<\n]{1,60}?)(?=\s*(?:—|:|<\/strong>))/g, `<span class="${TAG_LOC}">📄 $1 › $2</span>`);
+  // 표 칸에 대괄호 없이 판정 낱말만 있을 때도 같은 색 (AI 가 대괄호를 빠뜨린 경우 대비)
+  const cellTagClass = (t) => {
+    if (/^(불일치|오류|수정 ?필요|틀림)$/.test(t)) return TAG_RED;
+    if (/^(확인 ?필요|확인 ?권장|분석 ?제외)$/.test(t)) return TAG_AMBER;
+    if (/^(일치|정상|맞음|이상 ?없음)$/.test(t)) return TAG_GREEN;
+    return null;
+  };
 
   // 4. Markdown Table Parsing
   const tableRegex = /(?:\|.*\|\n?)+/g;
@@ -364,7 +381,9 @@ function formatChatText(rawText) {
         if (isHeader) {
           tableHtml += `<th class="px-3 py-2 bg-indigo-50 border border-gray-300 font-bold text-indigo-900">${cellText}</th>`;
         } else {
-          tableHtml += `<td class="px-3 py-2 border border-gray-300 bg-white text-gray-700">${cellText}</td>`;
+          const tagCls = cellTagClass(cellText.replace(/<[^>]+>/g, '').trim());
+          const cellHtml = tagCls ? `<span class="${tagCls}">${cellText}</span>` : cellText;
+          tableHtml += `<td class="px-3 py-2 border border-gray-300 bg-white text-gray-700">${cellHtml}</td>`;
         }
       });
       tableHtml += '</tr>';
@@ -1019,6 +1038,14 @@ chatInput.addEventListener('input', function () {
 });
 
 chatInput.addEventListener('keydown', (e) => {
+  // [예상 질문] 입력창이 비어 있고 예상 질문이 있으면 Tab 으로 채움 (그 외에는 Tab 기본 동작)
+  if (e.key === 'Tab' && !e.shiftKey && !e.isComposing && suggestedQuestion && !chatInput.value.trim()) {
+    e.preventDefault();
+    chatInput.value = suggestedQuestion;
+    chatInput.setSelectionRange(chatInput.value.length, chatInput.value.length);
+    chatInput.dispatchEvent(new Event('input', { bubbles: true }));
+    return;
+  }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     sendMessage();
@@ -1154,18 +1181,26 @@ function resetFileUploadState() {
   renderFileChips();
 }
 
+// [예상 질문] 첨부·스크랩 상태에 맞는 질문을 회색 안내로 보여 주고, 입력창이 비었을 때 Tab 을 누르면 그대로 채움 (2026-12-03)
+let suggestedQuestion = '';
+
 function updatePlaceholder() {
-  if (attachedFiles.length === 2) {
-    chatInput.placeholder = `첨부된 2개 파일('${attachedFiles[0].name}', '${attachedFiles[1].name}')을 비교 분석해보세요!`;
+  if (attachedFiles.length === 2 && scrapedWebContext) {
+    suggestedQuestion = "첨부된 2개 파일과 스크랩된 공문을 비교 분석해줘";
+  } else if (attachedFiles.length === 2) {
+    suggestedQuestion = "첨부된 2개 파일을 비교 분석해줘";
   } else if (attachedFiles.length === 1 && scrapedWebContext) {
-    chatInput.placeholder = "첨부된 파일과 스크랩된 화면을 비교 분석해보세요!";
+    suggestedQuestion = "첨부된 파일과 스크랩된 공문을 비교 분석해줘";
   } else if (attachedFiles.length === 1) {
-    chatInput.placeholder = `'${attachedFiles[0].name}' 파일 내용에 대해 무엇이든 물어보세요!`;
+    suggestedQuestion = "첨부한 파일 내용을 검토하고 수정할 곳이 있으면 알려줘";
   } else if (scrapedWebContext) {
-    chatInput.placeholder = "스크랩된 현재 화면에 대해 무엇이든 물어보세요!";
+    suggestedQuestion = "스크랩된 공문을 검토하고 수정할 곳이 있으면 알려줘";
   } else {
-    chatInput.placeholder = "질문을 입력하세요... (Shift+Enter로 줄바꿈)";
+    suggestedQuestion = '';
   }
+  chatInput.placeholder = suggestedQuestion
+    ? `${suggestedQuestion}  (Tab)`
+    : "질문을 입력하세요... (Shift+Enter로 줄바꿈)";
 }
 
 // 탭 활성화 감지하여 스크랩 상태 초기화
@@ -1344,8 +1379,8 @@ async function processFile(file) {
 
   // 드래그 앤 드롭 시 확장자 필터링 안전 검증
   const filename = file.name.toLowerCase();
-  if (!(filename.endsWith('.pdf') || filename.endsWith('.txt') || filename.endsWith('.csv') || filename.endsWith('.xlsx'))) {
-    alert("현재는 PDF, TXT, CSV, XLSX 파일만 지원합니다.");
+  if (!['.pdf', '.txt', '.csv', '.xlsx', '.hwp', '.hwpx'].some(ext => filename.endsWith(ext))) {
+    alert("현재는 PDF, TXT, CSV, XLSX, 한글(HWP·HWPX) 파일만 지원합니다.");
     fileUploadInput.value = "";
     return;
   }
@@ -1378,7 +1413,8 @@ async function processFile(file) {
 
       renderFileChips();
     } else {
-      addMessage("⚠️ 파일 첨부 실패: " + data.detail + "\n(혹시 옛날 .xls 파일을 이름만 .xlsx로 바꾸셨다면 엑셀에서 '다른 이름으로 저장'을 해주세요!)", false, true);
+      const xlsTip = filename.endsWith('.xlsx') ? "\n(혹시 옛날 .xls 파일을 이름만 .xlsx로 바꾸셨다면 엑셀에서 '다른 이름으로 저장'을 해주세요!)" : "";
+      addMessage("⚠️ 파일 첨부 실패: " + data.detail + xlsTip, false, true);
     }
   } catch (error) {
     addMessage("⚠️ 파일 파싱 서버 연결 실패: 파이썬 백엔드가 켜져 있는지 확인하세요.", false, true);

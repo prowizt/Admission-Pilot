@@ -2,7 +2,7 @@
 
 이 문서는 Admission-Pilot 프로젝트의 전체 시스템 구성, 설치 환경, 배포 프로세스 및 핵심 비즈니스 로직을 요약한 것입니다. 향후 새로운 개발자나 AI 에이전트가 프로젝트를 파악하고 유지보수할 때 핵심 참고 자료로 사용됩니다.
 
-> **마지막 점검: 2026-11-05** (Claude Code 와 코드 대조). 작업 규칙은 `CLAUDE.md`, 날짜별 변경 내역은 `docs/작업기록_YYYY-MM-DD.md` 참고.
+> **마지막 점검: 2026-11-16** (Claude Code 와 코드 대조). 작업 규칙은 `CLAUDE.md`, 날짜별 변경 내역은 `docs/작업기록_YYYY-MM-DD.md` 참고.
 
 ---
 
@@ -40,6 +40,7 @@
   | `value_resolver.py` | 이름 보정 (SQL 조건 값을 그 학년도 실제 값으로 맞춤) |
   | `doc_db_overlap.py` | 공문 검토 시 문서의 숫자 줄과 DB 구분 값 겹침 검사 → 라우터에 대조 쿼리 힌트 |
   | `process_log.py` | 요청별 콘솔 출력을 모아 감사 로그 `process_log` 칸에 저장 |
+  | `hwp_parser.py` | 챗봇 첨부(`/parse-file`)의 한글 .hwp·.hwpx 글자·표 추출 (한컴오피스 없이, `olefile` 사용) |
   | `claude_billing.py` | Claude 크레딧 예상 잔액 (콘솔 잔액 − 로그 비용) |
   | `tools/` | 로그 점검 도구 (`readlog.py`, `review_list.py`, `review_mark.py`) |
 

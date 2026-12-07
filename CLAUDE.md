@@ -45,6 +45,7 @@ FastAPI 백엔드(`backend/main.py`) + MS-SQL(DDU_ADMISSION, **운영 DB 공유*
 
 - LaTeX 기호(`\rightarrow`, `\times` 등) 금지 → `→`, `×` 같은 일반 기호.
 - 통계 대조는 학과별 한 줄마다 `[일치]` / `[불일치 - 서류: O명, DB: O명]` / `[불일치 - 서류 미기재(DB 기준: O명)]`.
+- 일반 공문 검토도 점검 항목마다 `[정상]`·`[일치]` / `[수정 필요]`·`[불일치]` / `[확인 필요]` 를 붙인다 (2026-11-20). 확장 `formatChatText` 가 초록·빨강·주황으로 칠하고, 표 칸에 판정 낱말만 있으면 대괄호가 없어도 칠한다.
 - 규정을 인용한 지적 끝에는 `(근거 문서: 문서명)`.
 - 수치 검증 요청이면 대조 결과를 맨 위에, 규정 검토 중심이면 검토 의견을 맨 위에. 표 수집 한계 안내는 맨 아래 짧게.
 
@@ -54,9 +55,12 @@ FastAPI 백엔드(`backend/main.py`) + MS-SQL(DDU_ADMISSION, **운영 DB 공유*
   - **서버는 Claude 가 Windows(WMI)에 맡겨 띄운다** — VS Code 안에서 `Start-Process` 로 띄우면 VS Code 를 끌 때 서버도 같이 꺼짐(2026-11-06, 종료 코드 3221225786 = Ctrl+C). PowerShell:
     `$py=(Get-Command python).Source; $si=New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]7}; Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine="`"$py`" run_servers.py"; CurrentDirectory='D:\Projects\Admission-Pilot'; ProcessStartupInformation=$si}` (python 은 전체 경로 필수 — 이름만 쓰면 반환값 9). 부모가 `WmiPrvSE` 면 정상.
   - 창 내용은 `logs/run_servers.log` 에 똑같이 남는다 (직전 실행은 `run_servers.prev.log`) → 시작 오류·콘솔 출력은 이 파일로 확인.
-  - **사용자는 VS Code 아래 터미널의 "서버 화면 보기"로 본다**: `watch_servers.py` 가 로그 파일을 색상 그대로 실시간 표시(읽기만 함, 재시작도 자동으로 따라감). `.vscode/tasks.json` 이 폴더를 열 때 자동 실행 — 꺼졌으면 Terminal → Run Task… → "서버 화면 보기".
-  - **백엔드 파일(`backend/*.py`)을 고친 뒤에는 반드시 15초쯤 뒤 `/health`·5175·5176 을 확인하고, 꺼졌으면 바로 위 명령으로 다시 띄운다** (사용자 지시 2026-11-06). Windows 에서 WatchFiles 자동 재시작의 Ctrl+C 신호가 같은 콘솔의 run_servers·vite 까지 꺼 버림 (`logs/run_servers.log` 에 `WatchFiles detected changes` → `종료 신호(Ctrl+C)`). 코드로 막지 않고 이렇게 처리하기로 함.
-  - 재시작 요청 시: Admission-Pilot 프로세스만 골라 끈다 (`Get-CimInstance Win32_Process` 명령줄에 `Admission-Pilot`·`run_servers.py`·포트 8000 소유 프로세스). **다른 프로젝트(StudentInfo, LizLab-Agent 등) 서버도 같은 PC 에서 돌고 있으니 python/node 를 통째로 끄지 않는다.** 그다음 위 명령으로 다시 띄우고 `/health` 200 확인.
+  - **사용자는 VS Code 아래 터미널의 "서버 화면 보기"로 본다**: `watch_servers.py` 가 로그 파일을 색상 그대로 실시간 표시(재시작도 자동으로 따라감). **시작할 때 8000·5175·5176 이 모두 꺼져 있으면 위 WMI 방식으로 서버를 자동으로 켜고**(PC 재시작 뒤 대비, 2026-11-11) 새 로그를 처음부터 보여 주며 서버마다 '준비됨'을 표시. 일부만 켜져 있으면 겹치지 않게 켜지 않고 안내만. `.vscode/tasks.json` 이 폴더를 열 때 자동 실행 — 꺼졌으면 Terminal → Run Task… → "서버 화면 보기".
+  - **백엔드 수정 후 서버 전체가 꺼지던 문제는 코드로 해결함 (2026-11-09).** 원인: Windows 에서 uvicorn 자동 재시작이 보내는 Ctrl+C 가 같은 콘솔의 run_servers·vite 까지 꺼 버림.
+    - `run_servers.py`: 자식 3개를 각자 숨은 별도 콘솔(`CREATE_NO_WINDOW`)로 띄움 (`CREATE_NEW_PROCESS_GROUP` 은 쓰지 않음). 끌 때는 `_kill_tree`(taskkill /T).
+    - `backend/main.py` 맨 아래: 숨은 콘솔에서는 Ctrl+C 가 처리되지 않고 대기해 옛 작업 프로세스가 안 꺼짐 → reloader 가 Ctrl+C 를 보낸 직후 콘솔(`CONOUT$`)에 한 글자를 씀. **이게 빠지면 `/health` 는 옛 코드로 계속 200 이라 겉으로는 정상처럼 보인다.**
+    - 이제 백엔드 파일을 고친 뒤에는 15초쯤 뒤 `/health` 확인만 한다. 새 코드가 반영됐는지 볼 때는 `logs/run_servers.log` 에 `WatchFiles detected changes` 뒤 `Finished server process` → `Started server process` 가 나왔는지 본다.
+  - 재시작 요청 시: Admission-Pilot 프로세스만 골라 끈다 (`Get-CimInstance Win32_Process` 명령줄에 `Admission-Pilot`·`run_servers.py`·포트 8000 소유 프로세스). **다른 프로젝트(StudentInfo, LizLab-Agent 등) 서버도 같은 PC 에서 돌고 있으니 python/node 를 통째로 끄지 않는다.** run_servers 는 `taskkill /T /F /PID <run_servers PID>` 로 묶음째 끈다 — 자식이 별도 콘솔이라 **run_servers 창만 닫거나 run_servers 만 죽이면 백엔드·vite 가 숨은 채 남아 포트를 잡는다**. 그다음 위 명령으로 다시 띄우고 `/health` 200 확인.
 - 콘솔이 cp949 → 스크립트는 `PYTHONIOENCODING=utf-8` 로 실행. DB 에 넣는 문자열도 cp949 로 표현 못 하는 글자(₩·이모지)는 `cp949_safe` 로.
 - DB 스크립트: `backend/tools/_db.py` 의 `connect()` 를 쓰거나, `load_dotenv(backend/.env)` 후 `app_config._owner_conn()`.
 - 설정값은 `backend/app_config.py` SPEC(기본값) + 대시보드 환경 설정(Sys_SystemSetting). 코드에 상수를 박지 말고 설정으로.

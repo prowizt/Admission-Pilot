@@ -121,7 +121,10 @@ def read_output(pipe, prefix):
 def listen_for_commands():
     try:
         while True:
-            cmd = sys.stdin.readline().strip().lower()
+            line = sys.stdin.readline()
+            if line == "":  # 입력 창이 없음(EOF) → 빈 줄을 계속 읽으며 무한 루프 돌지 않게 종료
+                return
+            cmd = line.strip().lower()
             if cmd in ['b', 'ㅠ']:
                 print("\n[시스템] 백업 명령어 감지! 깃허브 백업(git_push.py)을 새 창에서 시작합니다...")
                 root_dir = os.path.dirname(os.path.abspath(__file__))
@@ -129,6 +132,20 @@ def listen_for_commands():
                 subprocess.Popen(["start", "cmd", "/c", sys.executable, "git_push.py"], cwd=root_dir, shell=True)
     except Exception as e:
         print(f"[시스템] 키보드 입력 감지 오류: {e}")
+
+def _kill_tree(proc):
+    """프로세스와 그 자식(uvicorn 작업 프로세스, npm(cmd) → node)까지 모두 종료해 포트를 확실히 해제"""
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            proc.terminate()
+        proc.wait(timeout=3)
+    except Exception:
+        pass
 
 def start_servers():
     print("==================================================")
@@ -145,7 +162,14 @@ def start_servers():
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    
+
+    # 자식마다 보이지 않는 별도 콘솔(CREATE_NO_WINDOW)에서 실행 (2026-11-09):
+    # uvicorn 자동 재시작(reload)은 Windows 에서 콘솔 전체에 Ctrl+C(CTRL_C_EVENT)를 보내므로,
+    # 같은 콘솔이면 run_servers.py·vite 까지 꺼져 버림. CREATE_NEW_PROCESS_GROUP 은 쓰지 않음
+    # (그 그룹은 Ctrl+C 처리가 꺼져 reloader 가 작업 프로세스를 재시작하지 못할 수 있음).
+    # 대신 이 창의 Ctrl+C 가 자식에게 가지 않으므로 종료는 _kill_tree(taskkill /T)로 함.
+    child_flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
     # 1. 백엔드 FastAPI 서버 실행
     print("[시스템] 백엔드 FastAPI 서버 준비 중...")
     backend_proc = subprocess.Popen(
@@ -153,7 +177,8 @@ def start_servers():
         cwd=backend_dir,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        env=env
+        env=env,
+        creationflags=child_flags
     )
     
     # 2. 프론트엔드 Vite 서버 실행 (Windows 배치파일 기동을 위해 shell=True 사용)
@@ -163,7 +188,8 @@ def start_servers():
         cwd=frontend_dir,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        shell=True
+        shell=True,
+        creationflags=child_flags
     )
 
     # 2.5 학생용 프론트엔드 서버 실행
@@ -173,7 +199,8 @@ def start_servers():
         cwd=student_web_dir,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        shell=True
+        shell=True,
+        creationflags=child_flags
     )
     
     # 3. 실시간 리딩 스레드 구동 (ANSI 컬러 접두사 부여 - 밝은 빨강 / 밝은 초록)
@@ -220,51 +247,11 @@ def start_servers():
         # 프로세스 자원 청소 및 포트 점유 해제
         print("[시스템] 자식 프로세스들을 종료시키는 중...")
         
-        # 1차 부드러운 종료 시도
-        try:
-            backend_proc.terminate()
-        except Exception:
-            pass
-        try:
-            frontend_proc.terminate()
-        except Exception:
-            pass
-        try:
-            student_proc.terminate()
-        except Exception:
-            pass
-            
-        # 2초 대기 후 아직 살아있다면 강제 중단(Kill)
-        try:
-            backend_proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            try:
-                backend_proc.kill()
-            except Exception:
-                pass
-        except Exception:
-            pass
-            
-        try:
-            frontend_proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            try:
-                frontend_proc.kill()
-            except Exception:
-                pass
-        except Exception:
-            pass
+        # 프로세스 트리째 종료 (terminate 만 하면 npm 은 cmd 만 죽고 node 가, 백엔드는 reloader 만 죽고 작업 프로세스가 남음)
+        _kill_tree(backend_proc)
+        _kill_tree(frontend_proc)
+        _kill_tree(student_proc)
 
-        try:
-            student_proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            try:
-                student_proc.kill()
-            except Exception:
-                pass
-        except Exception:
-            pass
-            
         print("==================================================")
         print("✅ 모든 개발 서버가 성공적으로 중단되었습니다.")
         print("==================================================")

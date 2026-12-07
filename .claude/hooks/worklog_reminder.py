@@ -37,6 +37,9 @@ def work_dates():
         seen = set()
         with open(path, "rb") as f:
             for line in f:
+                # 세션을 열 때 자동으로 남는 hook 기록(이 알림 자체 등)은 작업으로 치지 않음 (2026-11-16, 11-12 처럼 열기만 한 날)
+                if b'"attachment":{' in line:
+                    continue
                 m = TS.search(line)
                 if not m:
                     continue

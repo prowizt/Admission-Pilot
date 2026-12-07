@@ -152,7 +152,7 @@ def get_system_prompt(user_role: str = "staff"):
         2. 실적 수치를 DB에서 가져왔다면 반드시 "최신 시스템 DB 확인 결과..." 라고 명시하십시오.
         3. 절대 추측하지 마십시오. 데이터가 없으면 없다고 하세요.
         4. 문서 검토 시 항상 제공된 '사전지식(실무 지침)'을 최우선 기준으로 적용하십시오.
-        5. '공식 규정(구매 규정, 예산·회계 규정 등)'과 '사전지식'이 상충될 경우 무조건 '사전지식'을 우선시하십시오.
+        5. '공식 규정'과 '사전지식'이 상충될 경우 무조건 '사전지식'을 우선시하십시오.
         6. 사용자가 여러 열(항목)로 된 표를 붙여 문서와 맞는지 확인해 달라고 하면, 열마다 유형(전형 등)별로 나눠 문서 기준과 대조하고 "모두 일치"처럼 묶어 넘기지 마십시오. 불일치로 판정하기 전에 문서의 비고·주석(※)에 그 경우를 허용하는 예외가 있는지 먼저 확인하고, 해당하면 불일치가 아니라 "예외 해당 여부 확인 필요"로 적으십시오. 답변 맨 끝에 [확인한 열]과 [문서에서 근거를 찾지 못한 열]을 짧게 적으십시오.
         """
 
@@ -641,6 +641,87 @@ def table_to_markdown(table):
     return md_table + "\n"
 
 
+def _xlsx_cell_text(val):
+    """엑셀 셀 값을 글자로 (정수인 실수는 소수점 없이, 시각 없는 날짜는 날짜만)"""
+    import datetime as _dt
+    if val is None:
+        return ""
+    if isinstance(val, float):
+        if val.is_integer():
+            return str(int(val))
+        # 61.35576514185044 같은 긴 소수는 넷째 자리까지 (엑셀 화면의 반올림 표시와 비슷하게)
+        return ("%.4f" % val).rstrip("0").rstrip(".")
+    if isinstance(val, _dt.datetime) and val.hour == 0 and val.minute == 0 and val.second == 0:
+        return val.strftime("%Y-%m-%d")
+    return str(val).replace("\n", " ").strip()
+
+
+def xlsx_to_markdown(content):
+    """
+    [엑셀 → 마크다운] 첨부·문서 등록·문서 수정에서 같이 쓰는 엑셀 변환 (2026-12-07)
+    - 숨기지 않은 모든 시트를 '#### [시트: 이름]' 제목과 함께 차례로 넣음 (예전엔 첫 시트만 읽어 둘째 시트 표가 빠졌음)
+    - 병합 셀: 표 전체 너비로 합친 줄(제목·안내문)이나 왼쪽 끝에서 시작해 그 줄에 혼자 있는 병합은 표 위에 글 한 줄로 한 번만,
+      그 밖의 병합(머리글·학과명 등)은 예전처럼 병합 영역 모든 칸에 값을 반복해 AI 가 열·행 소속을 알 수 있게 함
+    - 완전히 빈 줄·빈 열은 뺌
+    """
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
+    parts = []
+    for ws in wb.worksheets:
+        if ws.sheet_state != "visible":
+            continue
+        max_row, max_col = ws.max_row, ws.max_column
+        grid = [[_xlsx_cell_text(ws.cell(row=r + 1, column=c + 1).value) for c in range(max_col)] for r in range(max_row)]
+        used_cols = [c for c in range(max_col) if any(grid[r][c] for r in range(max_row))]
+        if not used_cols:
+            continue
+        col_lo, col_hi = used_cols[0], used_cols[-1]
+
+        note_rows = {}  # 행 번호 → 표 위에 글로 쓸 문장
+        raw = [row[:] for row in grid]  # 병합 채우기 전 원래 값 (같은 줄에 다른 글이 있는지 볼 때 씀)
+        for mr in ws.merged_cells.ranges:
+            min_col, min_row, mc, mrow = mr.bounds
+            top_left = grid[min_row - 1][min_col - 1]
+            # 글 한 줄로 뺄 병합: 표 전체 너비이거나, 표 왼쪽 끝에서 시작해 그 줄에 다른 글이 없는 가로 병합(시트 제목 등)
+            #   ('제출 사항'처럼 표 중간에서 시작하는 머리글 병합은 열 소속이 필요하므로 반복 유지)
+            alone_in_row = (min_col - 1) <= col_lo and all(
+                not raw[r][c]
+                for r in range(min_row - 1, mrow)
+                for c in range(max_col)
+                if not (min_col - 1 <= c < mc)
+            )
+            full_width = mc > min_col and (((min_col - 1) <= col_lo and (mc - 1) >= col_hi) or alone_in_row)
+            for r in range(min_row - 1, mrow):
+                for c in range(min_col - 1, mc):
+                    grid[r][c] = "" if full_width else top_left
+            if full_width and top_left:
+                note_rows[min_row - 1] = top_left
+
+        keep_cols = [c for c in range(max_col) if any(grid[r][c] for r in range(max_row))]
+        lines, block = [], []
+
+        def flush():
+            if not block:
+                return
+            lines.append("| " + " | ".join(block[0]) + " |")
+            lines.append("|" + "|".join(["---"] * len(block[0])) + "|")
+            for row in block[1:]:
+                lines.append("| " + " | ".join(row) + " |")
+            block.clear()
+
+        for r in range(max_row):
+            row = [grid[r][c] for c in keep_cols]
+            if r in note_rows:
+                flush()
+                lines.append(note_rows[r])
+            if any(row):
+                block.append(row)
+        flush()
+        if lines:
+            parts.append(f"#### [시트: {ws.title}]\n" + "\n".join(lines))
+    return "\n\n".join(parts)
+
+
 def get_mssql_connection():
     """
     MS-SQL 데이터베이스 연결 객체를 반환합니다.
@@ -686,6 +767,11 @@ def get_mssql_connection():
     except Exception as e:
         print(f"MS-SQL 연결 에러 발생: {e}")
         return None
+
+
+class DbUnavailable(Exception):
+    """[/chat] 질문 시작 때 DB 연결이 (다시 시도해도) 안 됨 → AI 를 부르지 않고 멈춤 (2026-11-17)
+    DB 없이 진행하면 사전지식·문서 목록·근무자 현황 없이 답하고 감사 로그도 남지 않음 (11-17 13:02 사례)"""
 
 
 def set_db_comment(cursor, table, column, text):
@@ -1150,31 +1236,7 @@ async def upload_knowledge(
                         for table in tables:
                             extracted_text += table_to_markdown(table)
         elif filename_lower.endswith('.xlsx'):
-            import openpyxl
-            wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
-            sheet = wb.worksheets[0]
-            
-            max_row = sheet.max_row
-            max_col = sheet.max_column
-            
-            grid = [[None for _ in range(max_col)] for _ in range(max_row)]
-            for row in range(max_row):
-                for col in range(max_col):
-                    val = sheet.cell(row=row+1, column=col+1).value
-                    if isinstance(val, str):
-                        val = val.replace('\n', ' ').strip()
-                    grid[row][col] = val
-                    
-            # 병합된 셀(merged cells) 처리: 병합된 영역 내 모든 셀에 좌상단 값 복사 (Flatten)
-            for merged_range in sheet.merged_cells.ranges:
-                min_col, min_row, max_col_merged, max_row_merged = merged_range.bounds
-                top_left_value = grid[min_row-1][min_col-1]
-                
-                for r in range(min_row-1, max_row_merged):
-                    for c in range(min_col-1, max_col_merged):
-                        grid[r][c] = top_left_value
-                        
-            extracted_text = table_to_markdown(grid)
+            extracted_text = xlsx_to_markdown(content)  # 모든 시트·병합 정리 (2026-12-07)
         elif filename_lower.endswith('.txt'):
             try:
                 extracted_text = content.decode('utf-8')
@@ -1258,18 +1320,25 @@ async def upload_knowledge(
 async def parse_file(file: UploadFile = File(...)):
     """
     [챗봇 첨부파일 파싱 전용 API]
-    업로드된 파일(PDF, TXT, CSV)에서 텍스트와 표(마크다운 변환)를 추출하여 즉시 반환합니다.
+    업로드된 파일(PDF, TXT, CSV, XLSX, 한글 HWP/HWPX)에서 텍스트와 표(마크다운 변환)를 추출하여 즉시 반환합니다.
     (ChromaDB나 SQL에 저장하지 않고 순수 파싱 용도로만 사용됨)
     """
     filename = file.filename.lower()
-    if not (filename.endswith('.pdf') or filename.endswith('.txt') or filename.endswith('.csv') or filename.endswith('.xlsx')):
-        raise HTTPException(status_code=400, detail="현재는 PDF, TXT, CSV, XLSX 파일만 지원합니다.")
+    if not filename.endswith(('.pdf', '.txt', '.csv', '.xlsx', '.hwp', '.hwpx')):
+        raise HTTPException(status_code=400, detail="현재는 PDF, TXT, CSV, XLSX, 한글(HWP·HWPX) 파일만 지원합니다.")
 
     try:
         content = await file.read()
         extracted_text = ""
 
-        if filename.endswith('.pdf'):
+        if filename.endswith(('.hwp', '.hwpx')):
+            # 한글 문서: 한컴오피스 없이 직접 글자·표를 읽음 (backend/hwp_parser.py)
+            # 암호·배포용 문서 등은 ValueError 안내 문구 → 아래 except 에서 "파일 파싱 오류: …" 로 사용자에게 보임
+            import hwp_parser
+            extracted_text = hwp_parser.parse_hangul(filename, content, table_to_markdown)
+            if not extracted_text.strip():
+                raise ValueError("한글 문서에서 글자를 찾지 못했습니다. PDF 로 저장해 첨부해 주세요.")
+        elif filename.endswith('.pdf'):
             with pdfplumber.open(io.BytesIO(content)) as pdf:
                 for page in pdf.pages:
                     page_text = page.extract_text()
@@ -1280,41 +1349,7 @@ async def parse_file(file: UploadFile = File(...)):
                         for table in tables:
                             extracted_text += table_to_markdown(table)
         elif filename.endswith('.xlsx'):
-            import openpyxl
-            wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
-            # 확실하게 맨 첫 번째(왼쪽) 시트를 선택 (wb.active는 마지막으로 보고 있던 시트가 잡히는 문제 방지)
-            sheet = wb.worksheets[0]
-            
-            max_row = sheet.max_row
-            max_col = sheet.max_column
-            
-            # 2차원 리스트(grid) 생성 후 데이터 복사
-            grid = [[None for _ in range(max_col)] for _ in range(max_row)]
-            for row in range(max_row):
-                for col in range(max_col):
-                    val = sheet.cell(row=row+1, column=col+1).value
-                    if isinstance(val, str):
-                        val = val.replace('\n', ' ').strip()
-                    grid[row][col] = val
-                    
-            # 병합된 셀(merged cells) 처리: 병합된 영역 내 모든 셀에 좌상단 값 복사 (Flatten)
-            for merged_range in sheet.merged_cells.ranges:
-                min_col, min_row, max_col_merged, max_row_merged = merged_range.bounds
-                top_left_value = grid[min_row-1][min_col-1]
-                
-                for row in range(min_row-1, max_row_merged):
-                    for col in range(min_col-1, max_col_merged):
-                        grid[row][col] = top_left_value
-                        
-            # 마크다운 표로 변환
-            md_lines = []
-            for i, row in enumerate(grid):
-                str_row = [str(x) if x is not None else "" for x in row]
-                md_lines.append("| " + " | ".join(str_row) + " |")
-                if i == 0:
-                    md_lines.append("|" + "|".join(["---"] * max_col) + "|")
-                    
-            extracted_text = "\n".join(md_lines)
+            extracted_text = xlsx_to_markdown(content)  # 모든 시트·병합 정리 (2026-12-07)
         else:
             # TXT, CSV 등 순수 텍스트 파일 처리
             # csv도 일반 텍스트 읽기로 처리 (단순 RAG용이므로)
@@ -1488,29 +1523,7 @@ async def update_document(
                             for table in tables:
                                 extracted_text += table_to_markdown(table)
             elif filename_lower.endswith('.xlsx'):
-                import openpyxl
-                wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
-                sheet = wb.worksheets[0]
-                
-                max_row = sheet.max_row
-                max_col = sheet.max_column
-                
-                grid = [[None for _ in range(max_col)] for _ in range(max_row)]
-                for row in range(max_row):
-                    for col in range(max_col):
-                        val = sheet.cell(row=row+1, column=col+1).value
-                        if isinstance(val, str):
-                            val = val.replace('\n', ' ').strip()
-                        grid[row][col] = val
-                        
-                for merged_range in sheet.merged_cells.ranges:
-                    min_col, min_row, max_col_merged, max_row_merged = merged_range.bounds
-                    top_left_value = grid[min_row-1][min_col-1]
-                    for r in range(min_row-1, max_row_merged):
-                        for c in range(min_col-1, max_col_merged):
-                            grid[r][c] = top_left_value
-                            
-                extracted_text = table_to_markdown(grid)
+                extracted_text = xlsx_to_markdown(content)  # 모든 시트·병합 정리 (2026-12-07)
             elif filename_lower.endswith('.txt'):
                 try:
                     extracted_text = content.decode('utf-8')
@@ -1919,6 +1932,12 @@ def chat_with_ai(request: ChatRequest, x_gemini_key: str = Header(None)):
 
         # 1. MS-SQL 실시간 구조 파악 (데이터 사전 자동 생성)
         conn = get_mssql_connection()
+        if not conn:
+            # [DB 연결 재시도] 순간적인 네트워크 끊김 대비 1번 더. 그래도 안 되면 근거 없이 답하지 않고 멈춤 (비용 없음)
+            print(" ├─ [DB] 연결 실패 → 한 번 더 시도합니다")
+            conn = get_mssql_connection()
+            if not conn:
+                raise DbUnavailable()
         dynamic_schema = get_dynamic_db_schema(conn, request.user_role) if conn else "DB 연결 불가"
         
         # =======================================================
@@ -2153,7 +2172,7 @@ def chat_with_ai(request: ChatRequest, x_gemini_key: str = Header(None)):
         {{
             "sql_query": "정형 데이터 조회가 필요하면 T-SQL SELECT 문을, 필요 없으면 'NONE'을 입력",
             "need_rag": true 혹은 false (비정형 문서 목록에서 찾아봐야 할 정보가 있다면 true),
-            "rag_search_query": "need_rag가 true일 경우, 참고할 문서를 [현재 데이터베이스 및 문서 카탈로그 현황]의 비정형 문서 목록에서 골라 **공식 문서명(제목)을 글자 그대로** 쉼표(,)로 연결하여 나열하십시오. 시스템은 이 문서명과 카탈로그 문서명을 대조해서만 문서를 찾으므로, 카탈로그에 없는 설명형 문구(예: 'OO 지급 기준', 'OO 수신처 규칙')는 절대 쓰지 마십시오. 질문의 근거가 될 수 있는 규정은 빠짐없이, 관련 없는 문서는 넣지 마십시오. (예: '구매 규정, 법인카드 사용 규정, 예산ㆍ회계 규정, 위임전결 규정')",
+            "rag_search_query": "need_rag가 true일 경우, 참고할 문서를 [현재 데이터베이스 및 문서 카탈로그 현황]의 비정형 문서 목록에서 골라 **공식 문서명(제목)을 글자 그대로** 쉼표(,)로 연결하여 나열하십시오. 시스템은 이 문서명과 카탈로그 문서명을 대조해서만 문서를 찾으므로, 카탈로그에 없는 설명형 문구(예: 'OO 지급 기준', 'OO 수신처 규칙')는 절대 쓰지 마십시오. 이 질문·공문을 판단하는 데 직접 필요한 문서만 고르고, 공문 내용과 관계없는 규정(예: 구매·검수가 없는 공문에 구매·검수 규정)은 넣지 마십시오. (형식 예: '문서명A, 문서명B')",
             "rag_year_filter": "특정 학년도의 문서만 찾아야 할 경우 해당 4자리 숫자 입력. 단, 학칙 등 상시 적용되는 문서를 찾아야 하거나 연도를 모르면 'ALL' 입력",
             "target_documents": "질문자가 특정 문서를 명시적으로 지정하여 검토를 요구한 경우(예: '2027학년도 모집요강만 보고 말해줘'), [현재 데이터베이스 및 문서 카탈로그 현황]을 참고하여 일치하는 공식 파일명들을 리스트 형태로 추출하십시오. (예: ['2027학년도 모집요강.pdf', '예산ㆍ회계 규정.pdf']). 지정이 없으면 빈 배열 []을 반환하십시오.",
             "knowledge_action": {{
@@ -3510,6 +3529,10 @@ def chat_with_ai(request: ChatRequest, x_gemini_key: str = Header(None)):
     - 통계 대조를 수행할 경우에 한하여, 학과별 통계 대조 시 개별 라인마다 `[일치]`, `[불일치 - 서류: O명, DB: O명]`, `[불일치 - 서류 미기재]` 와 같이 상태를 1:1로 정밀하게 명시하십시오.
     - `[일치]` 판정을 받은 학과라도 절대 임의로 요약하거나 일부 전형만 예시로 출력하지 마십시오. 괄호 `()` 안에 해당 학과에 배정된 모든 개별 전형명과 그 데이터(숫자 또는 문자 등 형태 무관)를 하나도 빠짐없이 100% 나열하여, 관리자가 모든 컬럼이 누락 없이 대조되었음을 시각적으로 확인할 수 있게 하십시오.
     - 서류 데이터가 존재하지 않는 학과는 `[불일치 - 서류 미기재]`로 표시하되, 최상단에 거창한 경고 안내문을 띄우지 마십시오.
+    - **[일반 공문 검토의 점검 결과 표시]** 통계 대조가 없는 공문 검토에서도 점검한 항목(금액 검산, 일정·요일, 결재선, 규정 적용 등)마다 결과를 대괄호 표시로 붙이십시오: 문제 없음은 `[정상]` 또는 `[일치]`, 고쳐야 하면 `[수정 필요]` 또는 `[불일치]`, 담당자 확인이 필요하면 `[확인 필요]`. 화면에서 이 표시에 색이 칠해지므로 표의 판정 칸에도 같은 낱말을 대괄호와 함께 쓰십시오 (예: `| 지출 합계 | 105,000 + 12,000 = 117,000원 | [일치] |`). 한 항목에 표시는 하나만 붙입니다.
+    - **[확인 필요는 핵심 사항에만]** `[확인 필요]`·`[수정 필요]`는 금액·산식, 인원·수치, 일정·요일, 결재선·규정 적용처럼 문서 내용이나 규정과 직접 관계된 항목에만 붙이십시오. 준비 일정이 촉박함, 운영 인력·도우미 충분 여부, 구매 절차 일반 안내, 결재가 아직 진행 중임, 금액 한글 병기 같은 부수적인 의견은 표시를 붙이지 말고 답변 맨 아래 '참고' 에 한두 줄로만 적으십시오.
+    - **[수정 필요는 근거가 확실할 때만]** `[수정 필요]`·`[불일치]`는 근거 문서나 <판단 기준 3>으로 틀린 것이 확실할 때만 쓰십시오. 근거 문서가 없거나 해석(인원 배분 방식 등)에 따라 결과가 달라지면 직접 계산한 값을 정답처럼 제시하지 말고 `[확인 필요]`로 쓰십시오. 같은 성격의 항목(예: 여러 학과의 같은 수당 산정)에는 같은 판정을 붙이십시오.
+    - **[지적 위치 표시]** 스크랩 공문과 첨부 파일처럼 검토 대상 문서가 2개 이상이면, `[확인 필요]`·`[수정 필요]`·`[불일치]` 지적마다 표시 바로 뒤에 `📄 문서이름 › 위치 —` 형식으로 어느 문서의 어디인지 적으십시오 (예: `[확인 필요] 📄 수입결의서 › 증빙 칸 — 증빙구분이 '기타'입니다`, `[수정 필요] 📄 공문 본문 › 나. 수입내역 표 — ...`). 문서이름은 첨부 파일명에서 앞 번호와 확장자를 뺀 짧은 이름, 웹 화면 스크랩은 '공문 본문'으로 씁니다. 검토 대상이 공문 하나뿐이면 생략합니다.
 14. **[실시간 보완 지식 한정 변호 금지 및 상세 분석 조절]**:
     - <판단 기준 3>에 등재된 예외 정책에 의하여 참작된 건에 대해서만 구구절절한 변호 문구를 서술하지 말고 생략하십시오.
     - 사용자가 "상세히", "빠짐없이" 분석해 달라고 요청한 경우에만 문서를 처음부터 끝까지 생략 없이 구체적으로 리포트하십시오.
@@ -3591,7 +3614,10 @@ def chat_with_ai(request: ChatRequest, x_gemini_key: str = Header(None)):
             else:
                 print(f" ├─ 토큰 사용량: 답변 {t_data[3]+t_data[4]:,} Tokens (총 {t_data[5]:,} Tokens)")
             print(f" ├─ 예상 비용: 약 {t_data[6]:.2f} 원 (부가세 {llm_client.VAT_RATE:.0%} 포함)")
-            print(f" └─ 감사 로그: #{log_id if log_id else '기록완료'} DB 저장 완료")
+            if log_id:
+                print(f" └─ 감사 로그: #{log_id} DB 저장 완료")
+            else:
+                print(f" └─ ⚠️ 감사 로그: DB 저장 실패 (위 오류 참고 — 대시보드·비용 통계에 이 질문이 빠짐)")
             print("=" * 70 + "\n", flush=True)
 
         # [NEW] 단축 종료(Short-circuit) 로직 추가
@@ -3747,9 +3773,11 @@ def chat_with_ai(request: ChatRequest, x_gemini_key: str = Header(None)):
             chat_lat = int((time_final_end - time_db_end) * 1000)
             log_id = None
             try:
+                if not conn:
+                    conn = get_mssql_connection()  # [감사 로그] 연결이 없으면 새로 연결해 저장 (비용 통계 누락 방지)
                 if conn:
                     cursor = conn.cursor()
-                    
+
                     # cp949 인코딩 에러 방지를 위해 호환되지 않는 특수문자/이모지 제거
                     def safe_str(txt):
                         if not txt: return ""
@@ -3801,6 +3829,23 @@ def chat_with_ai(request: ChatRequest, x_gemini_key: str = Header(None)):
                 "total_sql_count": total_sql_count,
                 "fetched_sql_count": fetched_sql_count
             }
+
+    except DbUnavailable:
+        # [DB 연결 불가로 중단] AI 호출 전이라 과금 없음. 감사 로그도 DB 가 없어 남길 수 없음
+        print(" └─ [DB] ⛔ 다시 시도해도 DB 에 연결되지 않아 AI 를 부르지 않고 중단 (비용 없음)", flush=True)
+        if request.user_role == "student":
+            from fastapi.responses import StreamingResponse
+            import json
+            def db_down_stream():
+                yield f"data: {json.dumps({'chunk': STUDENT_ERROR_MESSAGE}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'status': 'done', 'log_id': None}, ensure_ascii=False)}\n\n"
+            return StreamingResponse(db_down_stream(), media_type="text/event-stream")
+        return {
+            "status": "cancelled",
+            "reason": "db_unavailable",
+            "message": "⛔ 입시 DB 에 연결되지 않아 사전지식·문서 목록을 불러오지 못했습니다. "
+                       "근거 없이 답하지 않도록 AI 를 부르지 않고 멈췄습니다 (비용 없음). 잠시 뒤 같은 질문을 다시 보내 주세요."
+        }
 
     except llm_client.TokenLimitExceeded as e:
         # [토큰 한도 초과 취소] API 호출 전 단계에서 취소되어 과금이 없으므로 감사 로그도 남기지 않습니다.
@@ -5008,5 +5053,21 @@ app.include_router(excel_autofill_router)
 
 if __name__ == "__main__":
     import uvicorn
+    if sys.platform == "win32":
+        # (2026-11-09) run_servers.py 가 백엔드를 숨은 별도 콘솔(CREATE_NO_WINDOW)로 띄우면, uvicorn 재시작이 보내는
+        # Ctrl+C(CTRL_C_EVENT)가 콘솔에 아무 출력이 없어 처리되지 않고 대기 → 옛 작업 프로세스가 안 꺼져 재시작이 멈춤
+        # (/health 는 옛 코드로 계속 200). uvicorn 은 stdout 에 한 글자를 쓰지만 stdout 이 파이프라 콘솔에 닿지 않음.
+        # → 이 reloader 프로세스에서만 Ctrl+C 를 보낸 직후 콘솔(CONOUT$)에 직접 한 글자를 씀 (uvicorn 버전과 무관).
+        import signal as _signal
+        _orig_os_kill = os.kill
+        def _os_kill_and_poke_console(pid, sig):
+            _orig_os_kill(pid, sig)
+            if sig == _signal.CTRL_C_EVENT:
+                try:
+                    with open("CONOUT$", "w") as _con:
+                        _con.write(" ")
+                except OSError:
+                    pass
+        os.kill = _os_kill_and_poke_console
     # 코드 수정 시 자동 재시작(reload=True)을 켜서 개발 편의성을 극대화합니다.
     uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
