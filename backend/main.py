@@ -662,7 +662,8 @@ def xlsx_to_markdown(content):
     - 숨기지 않은 모든 시트를 '#### [시트: 이름]' 제목과 함께 차례로 넣음 (예전엔 첫 시트만 읽어 둘째 시트 표가 빠졌음)
     - 병합 셀: 표 전체 너비로 합친 줄(제목·안내문)이나 왼쪽 끝에서 시작해 그 줄에 혼자 있는 병합은 표 위에 글 한 줄로 한 번만,
       그 밖의 병합(머리글·학과명 등)은 예전처럼 병합 영역 모든 칸에 값을 반복해 AI 가 열·행 소속을 알 수 있게 함
-    - 완전히 빈 줄·빈 열은 뺌
+    - 표 옆에 따로 붙은 메모(병합한 열들에 다른 값이 없음)는 시트 끝에 '※ 표 옆 메모:' 로 한 번만
+    - 완전히 빈 줄·빈 열, 순번만 있는 빈 줄은 뺌
     """
     import openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
@@ -678,10 +679,26 @@ def xlsx_to_markdown(content):
         col_lo, col_hi = used_cols[0], used_cols[-1]
 
         note_rows = {}  # 행 번호 → 표 위에 글로 쓸 문장
+        side_notes = []  # 표 옆에 따로 붙은 메모 (시트 끝에 한 번만, 2026-12-14)
         raw = [row[:] for row in grid]  # 병합 채우기 전 원래 값 (같은 줄에 다른 글이 있는지 볼 때 씀)
         for mr in ws.merged_cells.ranges:
             min_col, min_row, mc, mrow = mr.bounds
             top_left = grid[min_row - 1][min_col - 1]
+            # 표 옆 메모: 병합한 열들에 병합 밖으로는 값이 하나도 없음 → 어느 행·열에도 속하지 않으므로 표에서 빼고 한 번만
+            #   (머리글·학과명 병합은 같은 열 아래에 값이 있으므로 여기에 걸리지 않음)
+            alone_in_cols = all(
+                not raw[r][c]
+                for c in range(min_col - 1, mc)
+                for r in range(max_row)
+                if not (min_row - 1 <= r < mrow)
+            )
+            if alone_in_cols:
+                for r in range(min_row - 1, mrow):
+                    for c in range(min_col - 1, mc):
+                        grid[r][c] = ""
+                if top_left and top_left not in side_notes:
+                    side_notes.append(top_left)
+                continue
             # 글 한 줄로 뺄 병합: 표 전체 너비이거나, 표 왼쪽 끝에서 시작해 그 줄에 다른 글이 없는 가로 병합(시트 제목 등)
             #   ('제출 사항'처럼 표 중간에서 시작하는 머리글 병합은 열 소속이 필요하므로 반복 유지)
             alone_in_row = (min_col - 1) <= col_lo and all(
@@ -714,9 +731,15 @@ def xlsx_to_markdown(content):
             if r in note_rows:
                 flush()
                 lines.append(note_rows[r])
+            # 순번만 있고 나머지가 빈 줄(양식의 남는 칸)은 뺌
+            filled = [x for x in row if x]
+            if len(filled) == 1 and row[0] and row[0].isdigit():
+                continue
             if any(row):
                 block.append(row)
         flush()
+        for note in side_notes:
+            lines.append(f"※ 표 옆 메모: {note}")
         if lines:
             parts.append(f"#### [시트: {ws.title}]\n" + "\n".join(lines))
     return "\n\n".join(parts)
@@ -1300,8 +1323,8 @@ async def upload_knowledge(
             # [토큰 수] 참고 문서로 뽑히면 AI 입력에 들어가는 양 (대시보드 표시용, Claude 기준 무료 계산 API)
             token_count = doc_token_count(safe_text)
             cursor.execute("""
-                INSERT INTO Sys_DocumentCatalog (doc_id, filename, doc_type, year, title, description, is_public, token_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO Sys_DocumentCatalog (doc_id, filename, doc_type, year, title, description, is_public, token_count, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, GETDATE())
             """, (doc_id, file.filename, doc_type, year, title, desc_val, is_public, token_count))
             conn.commit()
             cursor.close()
@@ -1543,17 +1566,25 @@ async def update_document(
         try:
             cursor = conn.cursor()
             desc_val = description if description else ""
+            # [수정일] 활성 스위치만 켜고 끈 경우는 수정일을 바꾸지 않음 (같은 PUT 을 쓰므로 이전 값과 비교, 2026-12-11)
+            cursor.execute("SELECT year, title, description, is_public FROM Sys_DocumentCatalog WHERE doc_id=?", (doc_id,))
+            prev = cursor.fetchone()
+            _norm = lambda v: (v or "").strip()
+            content_changed = bool(filename_val) or prev is None or any(
+                _norm(a) != _norm(b) for a, b in zip(prev, (year, title, desc_val, is_public))
+            )
+            touch_sql = ", updated_at=GETDATE()" if content_changed else ""
             if filename_val:
-                cursor.execute("""
-                    UPDATE Sys_DocumentCatalog 
-                    SET year=?, title=?, description=?, is_public=?, is_active=?, filename=?, token_count=?
+                cursor.execute(f"""
+                    UPDATE Sys_DocumentCatalog
+                    SET year=?, title=?, description=?, is_public=?, is_active=?, filename=?, token_count=?{touch_sql}
                     WHERE doc_id=?
                 """, (year, title, desc_val, is_public, is_active, filename_val,
                       doc_token_count(safe_text) if safe_text is not None else None, doc_id))
             else:
-                cursor.execute("""
-                    UPDATE Sys_DocumentCatalog 
-                    SET year=?, title=?, description=?, is_public=?, is_active=?
+                cursor.execute(f"""
+                    UPDATE Sys_DocumentCatalog
+                    SET year=?, title=?, description=?, is_public=?, is_active=?{touch_sql}
                     WHERE doc_id=?
                 """, (year, title, desc_val, is_public, is_active, doc_id))
             conn.commit()
@@ -4278,10 +4309,11 @@ async def get_document_catalog():
         # 프론트엔드 UI에 맞게 날짜 포맷팅 및 최신순 정렬
         cursor.execute("""
             SELECT doc_id, filename, doc_type, year, title, is_public, 
-                   CONVERT(VARCHAR(10), uploaded_at, 120) AS uploaded_at, 
-                   description, is_active 
+                   CONVERT(VARCHAR(10), uploaded_at, 120) AS uploaded_at,
+                   CONVERT(VARCHAR(16), ISNULL(updated_at, uploaded_at), 120) AS updated_at,
+                   description, is_active
             FROM Sys_DocumentCatalog
-            ORDER BY uploaded_at DESC
+            ORDER BY ISNULL(Sys_DocumentCatalog.updated_at, Sys_DocumentCatalog.uploaded_at) DESC
         """)
         
         columns = [column[0] for column in cursor.description]

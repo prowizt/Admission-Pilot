@@ -151,9 +151,10 @@ export default function Dashboard() {
     const matchPublic = publicFilter === 'all' || doc.is_public === publicFilter;
     return matchSearch && matchType && matchPublic;
   }).sort((a, b) => {
-    const dateA = a.uploaded_at ? new Date(a.uploaded_at).getTime() : 0;
-    const dateB = b.uploaded_at ? new Date(b.uploaded_at).getTime() : 0;
-    return dateB - dateA; // 최신등록일이 제일 위에 오도록 내림차순 정렬
+    // 최근 수정한 문서가 맨 위 (수정일 'YYYY-MM-DD HH:MI' 문자열 비교, 없으면 등록일) — 2026-12-11
+    const dateA = a.updated_at || a.uploaded_at || '';
+    const dateB = b.updated_at || b.uploaded_at || '';
+    return dateB.localeCompare(dateA);
   });
 
   const filteredTables = tables.filter(table => {
@@ -435,7 +436,7 @@ export default function Dashboard() {
                         <th className="px-4 py-2 text-[12px] font-extrabold text-slate-700 w-20 text-center">연도</th>
                         <th className="px-4 py-2 text-[12px] font-extrabold text-slate-700">문서 제목</th>
                         <th className="px-4 py-2 text-[12px] font-extrabold text-slate-700 w-24 text-center" title="참고 문서로 뽑히면 AI 입력에 들어가는 토큰 수 (Claude 기준)">토큰</th>
-                        <th className="px-4 py-2 text-[12px] font-extrabold text-slate-700 w-28 text-center">등록일</th>
+                        <th className="px-4 py-2 text-[12px] font-extrabold text-slate-700 w-28 text-center" title="제목·설명·연도·권한·파일을 마지막으로 고친 날 (활성 켜고 끄기는 제외). 마우스를 올리면 등록일">수정일</th>
                         <th className="px-4 py-2 text-[12px] font-extrabold text-slate-700 w-20 text-center">활성</th>
                       </tr>
                     </thead>
@@ -482,7 +483,7 @@ export default function Dashboard() {
                               {tokenBadge(tokenCounts?.documents[doc.filename], 20000, '참고 문서로 뽑히면 AI 입력에 들어가는 토큰 수')}
                             </td>
                             <td className="px-4 py-2 min-w-0 text-center whitespace-nowrap">
-                              <span className="text-[11px] font-medium text-gray-500">{doc.uploaded_at?.substring(0, 10)}</span>
+                              <span className="text-[11px] font-medium text-gray-500" title={`등록일 ${doc.uploaded_at || '-'}`}>{(doc.updated_at || doc.uploaded_at)?.substring(0, 10)}</span>
                             </td>
                             <td className="px-4 py-2 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                               <button 
@@ -533,7 +534,7 @@ export default function Dashboard() {
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           {tokenCounts?.documents[doc.filename] !== undefined && <span className="font-mono">{tokenCounts.documents[doc.filename].toLocaleString()}토큰</span>}
-                          <span>{doc.uploaded_at?.substring(0, 10)}</span>
+                          <span title={`등록일 ${doc.uploaded_at || '-'}`}>수정 {(doc.updated_at || doc.uploaded_at)?.substring(0, 10)}</span>
                           <span className="font-bold">{doc.is_public === 'Y' ? '🟢 공개' : '🔴 보안'}</span>
                         </div>
                       </div>

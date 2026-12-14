@@ -105,6 +105,7 @@ Columns:
  - description (nvarchar) NULL -- 문서 설명 및 AI/관리자 힌트
  - is_active (char(1)) NOT NULL DEFAULT ('Y') -- 활성 여부 (Y: 활성, N: 비활성)
  - token_count (int(4)) NULL -- 본문 토큰 수 (Claude 기준, 업로드 시 계산 · 참고 문서로 뽑히면 AI 입력에 들어가는 양)
+ - updated_at (datetime(8)) NULL -- 최종 수정 일시 (업로드·제목/설명/연도/권한/파일 수정 시 갱신, 활성 켜고 끄기는 제외)
 
 =========================================
 Table: Sys_MetricCatalog (지표 사전 (AI는 지표만 고르고 SQL은 서버가 조립))
